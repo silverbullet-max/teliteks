@@ -3,16 +3,17 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "22.x"
   },
   "scripts": {
-    "build": "node web/build.mjs",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "rakit": "node web/build.mjs"
+  },
+  "dependencies": {
+    "@libsql/client": "0.18.0",
+    "@vercel/functions": "4.0.8"
   },
   "devDependencies": {
     "@fontsource-variable/dm-sans": "6.0.0",
-    "lucide-static": "1.96.0",
-    "wrangler": "^4"
+    "lucide-static": "1.96.0"
   }
 }

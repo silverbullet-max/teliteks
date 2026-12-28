@@ -1757,6 +1757,12 @@ const Live = {
     if (r.status === 401 && path !== '/admin/login') { Session.set(null); go('#/admin-masuk'); }
     throw Object.assign(new Error(j.message || 'Server sedang bermasalah. Coba lagi.'), { status: r.status });
   },
+  /* Kirim berkas berpotongan, tiga sekaligus, dengan percobaan ulang. Hasilnya kode unggahan. */
+  async upload(file) {
+    const SIZE = 1.5 * 1048576, up = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join(''), n = Math.ceil(file.size / SIZE); let i = 0;
+    const work = async () => { while (i < n) { const k = i++; for (let t = 0; ; t++) try { await this.api('PUT', `/uploads/${up}/${k}`, file.slice(k * SIZE, (k + 1) * SIZE)); break; } catch (e) { if (t > 1 || (e.status && e.status < 500)) throw e; await new Promise(r => setTimeout(r, 700 * (t + 1))); } } };
+    await Promise.all([work(), work(), work()]); return up;
+  },
   head: x => encodeURIComponent(JSON.stringify(x)),
   token: o => ({ 'X-Order-Token': Access.all()[o.id] || o.token }),
   put(o) { const l = Store.db.orders, i = l.findIndex(x => x.id === o.id); i < 0 ? l.push(o) : l[i] = o; return o; },
@@ -1822,8 +1828,9 @@ if (LIVE) {
     init() {},
     async get(kind, id) {
       const key = kind + ':' + id; if (this.map.has(key)) return this.map.get(key); const o = Service.get(id), adm = adminView();
-      const r = await fetch(`${CONFIG.API_BASE_URL}${adm ? '/admin' : ''}/orders/${id}/files/${kind}`, { headers: adm ? {} : Live.token(o) }); if (r.status === 404) return null; if (!r.ok) throw new Error('Berkas belum bisa diambil. Coba lagi.');
-      const f = new File([await r.blob()], kind === 'report' ? o.result.report.name : o.file.name, { type: r.headers.get('content-type') }); this.map.set(key, f); return f;
+      const part = async n => { const r = await fetch(`${CONFIG.API_BASE_URL}${adm ? '/admin' : ''}/orders/${id}/files/${kind}?part=${n}`, { headers: adm ? {} : Live.token(o) }); if (r.status === 404) return null; if (!r.ok) throw new Error('Berkas belum bisa diambil. Coba lagi.'); return r; };
+      const r = await part(0); if (!r) return null; const rest = await Promise.all(Array.from({ length: +r.headers.get('x-parts') - 1 }, (_, i) => part(i + 1))); if (rest.includes(null)) return null;
+      const f = new File(await Promise.all([r, ...rest].map(x => x.blob())), kind === 'report' ? o.result.report.name : o.file.name, { type: r.headers.get('x-type') }); this.map.set(key, f); return f;
     }
   });
   Object.assign(Integrations.payment, { ready: () => Live.gateway.ready, createCharge: o => Live.api('POST', `/orders/${o.id}/pay`, {}, Live.token(o)), status: o => Live.api('POST', `/orders/${o.id}/check`, {}, Live.token(o)) });
@@ -1833,7 +1840,7 @@ if (LIVE) {
     async logout() { Session.set(null); await Live.api('POST', '/admin/logout', {}).catch(() => {}); Store.db.orders = []; Store.db.notices = []; Integrations.files.map.clear(); await Promise.all([Live.config(), Live.mine()]); },
     async lookup(id, name) { const o = await Live.api('POST', '/lookup', { id, name }); Access.grant(o); if (!Session.admin()) Live.put(o); return o; },
     async openLink(id, token) { const g = Access.all(); Access.save({ ...g, [id]: token }); await Live.mine(); return id in Access.all(); },
-    async create(d) { const o = await Live.api('POST', '/orders', d.file, { 'X-Order': Live.head({ name: d.name, fileName: d.file.name, consent: d.consent }) }); Access.grant(o); Integrations.files.put('doc', o.id, d.file); Live.quotes = {}; Live.put(o); Live.config().catch(() => {}); Live.push.attach(o)?.catch(() => {}); return o; },
+    async create(d) { const o = await Live.api('POST', '/orders', { name: d.name, fileName: d.file.name, consent: d.consent, upload: await Live.upload(d.file) }); Access.grant(o); Integrations.files.put('doc', o.id, d.file); Live.quotes = {}; Live.put(o); Live.config().catch(() => {}); Live.push.attach(o)?.catch(() => {}); return o; },
     async submitProof(id, { method, amount, proof }) { return Live.order(id, 'proof', await (await fetch(proof.data)).blob(), { 'X-Proof': Live.head({ methodId: method.id, amount }) }); },
     logWa(id) { Live.order(id, 'wa', {}).catch(() => {}); },
     async cancelMine(id) { await Live.order(id, 'cancel', {}); Live.quotes = {}; await Live.config(); },
@@ -1841,7 +1848,7 @@ if (LIVE) {
     async offerSample(id) { await Live.order(id, 'sample', {}); },
     gatewayPaid(id, r) { if (r.payment?.state !== 'verified') return false; Live.put(r); return true; },
     approve: (id, note) => Live.act(id, 'approve', { note }), reject: (id, note) => Live.act(id, 'reject', { note }), setStatus: (id, status, note) => Live.act(id, 'status', { status, note }), setDue: (id, at) => Live.act(id, 'due', { at }), logDelivery: (id, text) => Live.act(id, 'log', { text }),
-    async saveResult(id, { similarity, parts, meta, checkedAt, note, file }, finish) { await Live.api('PUT', `/admin/orders/${id}/result`, file || undefined, { 'X-Result': Live.head({ similarity, parts, meta, checkedAt, note, finish, fileName: file?.name }) }); if (file) Integrations.files.put('report', id, file); await Live.admin(); },
+    async saveResult(id, { similarity, parts, meta, checkedAt, note, file }, finish) { await Live.api('PUT', `/admin/orders/${id}/result`, { similarity, parts, meta, checkedAt, note, finish, fileName: file?.name, upload: file ? await Live.upload(file) : undefined }); if (file) Integrations.files.put('report', id, file); await Live.admin(); },
     async remove(id) { await Live.api('DELETE', `/admin/orders/${id}`); for (const k of ['doc', 'report']) Integrations.files.drop(k, id); await Live.admin(); },
     async addSample(t) { await Live.api('POST', '/admin/testimonials', t); await Live.admin(); }, async setTestimonial(id, approved) { await Live.api('PATCH', '/admin/testimonials/' + id, { approved }); await Live.admin(); }, async dropTestimonial(id) { await Live.api('DELETE', '/admin/testimonials/' + id); await Live.admin(); },
     async saveSettings(patch) { await Live.api('PUT', '/admin/settings', patch); await Live.admin(); return true; },

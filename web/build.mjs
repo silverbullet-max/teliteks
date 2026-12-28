@@ -1,6 +1,6 @@
 import fs from 'fs';
-/* Merakit website satu berkas dari folder ini. Jalankan: npm run build
-   Hasil: public/index.html, public/_headers, src/defaults.js, dan pratinjau.html (mode demo, tidak ikut terpasang). */
+/* Merakit website satu berkas dari folder ini. Jalankan: npm run rakit
+   Hasil: public/index.html, server/defaults.js, header keamanan di vercel.json, dan pratinjau.html (mode demo, tidak ikut terpasang). */
 import { fileURLToPath } from 'url';
 const W=fileURLToPath(new URL('.',import.meta.url)).replace(/\/$/,''), B=W+'/..', r=f=>fs.readFileSync(`${W}/${f}`,'utf8');
 const im=f=>'data:image/png;base64,'+fs.readFileSync(`${W}/img/${f}.png`).toString('base64');
@@ -50,7 +50,8 @@ import vm from 'vm'; import crypto from 'crypto';
 if(!html.includes("MODE: 'demo',")) throw 'MODE tidak ditemukan';
 const live=html.replace("MODE: 'demo',","MODE: 'live',").replace('<link rel="icon"','<link rel="manifest" href="/manifest.webmanifest">\n<link rel="apple-touch-icon" href="/ikon-192.png">\n<link rel="icon"'); fs.writeFileSync(B+'/public/index.html',live);
 const codes=[...live.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]); if(codes.length!==2) throw 'jumlah skrip '+codes.length; const h=codes.map(x=>`'sha256-${crypto.createHash('sha256').update(x).digest('base64')}'`).join(' ');
-fs.writeFileSync(B+'/public/_headers',`/*\n  Content-Security-Policy: default-src 'self'; script-src ${h}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src data:; connect-src 'self' data:; worker-src 'self'; manifest-src 'self'; frame-src blob:; object-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Permissions-Policy: camera=(), microphone=(), geolocation=()\n  Strict-Transport-Security: max-age=31536000\n`);
+const csp=`default-src 'self'; script-src ${h}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src data:; connect-src 'self' data:; worker-src 'self'; manifest-src 'self'; frame-src blob:; object-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+const vj=JSON.parse(fs.readFileSync(B+'/vercel.json','utf8')); vj.headers=[{source:'/((?!api/).*)',headers:Object.entries({'Content-Security-Policy':csp,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()','Strict-Transport-Security':'max-age=31536000'}).map(([key,value])=>({key,value}))}]; fs.writeFileSync(B+'/vercel.json',JSON.stringify(vj,null,2)+'\n');
 const cx={}; vm.createContext(cx); const core=r('core.js'), cut=(a,z)=>{const i=core.indexOf(a);return core.slice(i,core.indexOf(z,i))};
 vm.runInContext(`const QRIS_IMG='${im('qris')}';const CONFIG={ADMIN_WHATSAPP:'${core.match(/ADMIN_WHATSAPP: '(\d+)'/)[1]}'};${cut('function defaultSettings()','/* Data demonstrasi')};${cut('  const testimonials = [','  return { version')};globalThis.o=[defaultSettings(),testimonials]`,cx);
-fs.writeFileSync(B+'/src/defaults.js','/* Dibuat otomatis dari sumber website. Setelah website berjalan, ubah lewat Pengaturan. */\nexport const DEFAULT_SETTINGS = '+JSON.stringify(cx.o[0],null,2)+';\nexport const DEFAULT_TESTIMONIALS = '+JSON.stringify(cx.o[1],null,2)+';\n');
+fs.writeFileSync(B+'/server/defaults.js','/* Dibuat otomatis dari sumber website. Setelah website berjalan, ubah lewat Pengaturan. */\nexport const DEFAULT_SETTINGS = '+JSON.stringify(cx.o[0],null,2)+';\nexport const DEFAULT_TESTIMONIALS = '+JSON.stringify(cx.o[1],null,2)+';\n');

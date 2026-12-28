@@ -1,69 +1,43 @@
-# Memasang TeliTeks
+# Memasang TeliTeks di Vercel
 
-Backend ini berjalan di Cloudflare Workers. Websitenya sudah ikut di folder `public`, jadi sekali pasang keduanya langsung aktif di satu alamat.
+Semua langkah bisa dilakukan lewat browser. Setiap perubahan di branch `main` akan terpasang otomatis.
 
-Ada dua cara memasang. Pilih salah satu.
+## Pilih paket yang sesuai
 
-## Cara A: lewat browser, tanpa terminal
+Paket gratis Vercel (Hobby) hanya untuk pemakaian pribadi yang tidak komersial, dan menerima pembayaran termasuk komersial. Untuk jasa berbayar seperti ini pakai paket Pro. Cek ketentuan terbarunya di https://vercel.com/docs/limits/fair-use-guidelines dan harganya di https://vercel.com/pricing.
 
-Cocok bila kamu hanya memegang HP atau tidak mau memasang apa pun di komputer.
+## Pasang pertama kali
 
-1. Buka https://dash.cloudflare.com, lalu Workers & Pages > Create > Import a repository. Hubungkan GitHub dan pilih repositori `teliteks`.
-2. Biarkan nama proyek `teliteks` dan deploy command `npx wrangler deploy`, lalu tekan Deploy. Basis data dan penyimpanan berkas dibuat otomatis.
-3. Buka teliteks > Settings > Variables and Secrets > Add. Pilih jenis **Secret**, isi nama `ADMIN_PASSWORD`, lalu password admin minimal 10 karakter. Tekan Deploy.
+1. Masuk ke https://vercel.com dengan akun GitHub, lalu pilih **Add New > Project**. Pilih repositori `teliteks`, lalu tekan **Import**.
+2. Biarkan pengaturan build apa adanya. Buka **Environment Variables**, tambahkan `ADMIN_PASSWORD` berisi password admin minimal 10 karakter, lalu tekan **Deploy**.
+3. Buka proyeknya, pilih tab **Storage > Create Database > Turso**. Pilih lokasi yang paling dekat dengan Singapura, lalu hubungkan ke proyek `teliteks`. Variabel `TURSO_DATABASE_URL` dan `TURSO_AUTH_TOKEN` terisi sendiri.
+4. Buka tab **Deployments**, tekan titik tiga pada deployment teratas, lalu **Redeploy**. Langkah ini wajib supaya basis datanya terbaca.
 
-Setiap perubahan di repositori otomatis terpasang.
+Tabel dibuat otomatis saat website pertama kali dibuka. Halaman admin ada di `/#/admin-masuk`.
 
-## Cara B: lewat terminal di komputer
+Sebelum membagikan alamatnya, coba satu pesanan sendiri dari HP sampai laporannya terunduh.
 
-### Yang disiapkan
+### Kalau ada masalah
 
-- Akun Cloudflare gratis: https://dash.cloudflare.com/sign-up
-- Node.js versi 22 atau lebih baru di komputer: https://nodejs.org
-
-### Pasang pertama kali
-
-Buka terminal di folder ini, lalu jalankan satu per satu.
-
-1. Pasang alatnya.
-   ```bash
-   npm install
-   ```
-2. Masuk ke Cloudflare. Browser akan terbuka, lalu tekan Allow.
-   ```bash
-   npx wrangler login
-   ```
-3. Pasang website. Basis data dan penyimpanan berkas dibuat otomatis.
-   ```bash
-   npx wrangler deploy
-   ```
-4. Buat password admin, minimal 10 karakter. Ketik saat diminta. Jangan ditulis di berkas mana pun.
-   ```bash
-   npx wrangler secret put ADMIN_PASSWORD
-   ```
-
-### Setelah terpasang
-
-Alamat website muncul di akhir proses deploy, misalnya `https://teliteks.namamu.workers.dev`. Halaman admin ada di `/#/admin-masuk`.
-
-Setelah masuk, coba satu pesanan sendiri dari HP sampai laporannya terunduh sebelum alamatnya dibagikan.
+| Pesan | Artinya |
+|---|---|
+| Basis data belum terhubung | Langkah 3 atau 4 belum selesai |
+| ADMIN_PASSWORD belum dipasang di server | Variabelnya belum ada, atau kurang dari 10 karakter. Tambahkan di Settings > Environment Variables, lalu Redeploy |
+| Server sedang bermasalah | Lihat rinciannya di tab Logs pada proyek |
 
 ## Mengaktifkan Midtrans
 
 Selama belum aktif, pelanggan membayar lewat QRIS dan kamu memverifikasi buktinya.
 
 1. Daftar di https://dashboard.midtrans.com, lalu pilih mode **Sandbox**.
-2. Ambil **Server Key** di Settings > Access Keys, lalu pasang di server.
-   ```bash
-   npx wrangler secret put MIDTRANS_SERVER_KEY
-   ```
+2. Ambil **Server Key** di Settings > Access Keys. Di Vercel, tambahkan sebagai `MIDTRANS_SERVER_KEY` di Settings > Environment Variables, lalu Redeploy.
 3. Di website, buka Pengaturan > Pembayaran, lalu centang "Aktifkan pembayaran otomatis Midtrans".
 4. Coba bayar dengan simulator: https://simulator.sandbox.midtrans.com. Pesanan harus berubah menjadi "Pembayaran Diterima" sendiri.
-5. Setelah akun produksi disetujui, ubah `MIDTRANS_PRODUCTION` menjadi `"true"` di `wrangler.jsonc`, jalankan lagi langkah 2 dengan Server Key produksi, lalu `npx wrangler deploy`.
+5. Setelah akun produksi disetujui, ganti `MIDTRANS_SERVER_KEY` dengan kunci produksi, tambahkan `MIDTRANS_PRODUCTION` berisi `true`, lalu Redeploy.
 
 Alamat notifikasi dikirim otomatis pada setiap tagihan. Kalau dashboard Midtrans memintanya, isi `https://alamat-websitemu/api/webhooks/midtrans`.
 
-Cara bayar yang tampil diatur lewat `MIDTRANS_PAYMENTS`. Isinya sekarang hanya QRIS dan GoPay, karena biaya tetap virtual account terlalu besar untuk pesanan Rp12.000.
+Cara bayar bawaannya hanya QRIS dan GoPay, karena biaya tetap virtual account terlalu besar untuk pesanan Rp12.000. Untuk mengubahnya, tambahkan variabel `MIDTRANS_PAYMENTS`, misalnya `other_qris,gopay,bca_va`.
 
 ## Notifikasi pelanggan
 
@@ -71,29 +45,21 @@ Tidak perlu disiapkan, kuncinya dibuat otomatis oleh server. Pelanggan menekan "
 
 - Android, Windows, dan Mac: langsung dari browser.
 - iPhone: website perlu ditambahkan ke Layar Utama dulu (Bagikan > Tambah ke Layar Utama). Petunjuknya tampil di halaman pesanan.
-- Pelanggan yang tidak mengaktifkan tetap melihat statusnya di halaman Lacak dan unduh.
 
 ## Domain sendiri
 
-Di dashboard Cloudflare, buka Workers & Pages > teliteks > Settings > Domains & Routes, lalu tambahkan domainmu.
+Di proyek Vercel, buka Settings > Domains, lalu tambahkan domainmu.
 
 ## Yang berjalan sendiri
 
 - Pesanan yang tidak dibayar dalam 24 jam ditutup, dokumennya dihapus, dan kuota pelanggan barunya kembali.
 - Dokumen dan laporan dihapus sesuai masa simpan di Pengaturan.
-- Tautan pribadi pelanggan bisa dibuka di perangkat mana pun.
+- Pembersihan berjalan paling sering sekali sejam saat website dikunjungi, dan paling lambat sekali sehari.
 
-## Batas paket gratis Cloudflare
+## Penyimpanan
 
-Penyimpanan berkas total sekitar 1 GB dan 1.000 penyimpanan per hari. Tiap berkas paling besar 24 MB. Kalau penyimpanan hampir penuh, perpendek masa simpan dokumen di Pengaturan.
+Data dan berkas pelanggan disimpan di Turso. Tiap berkas paling besar 24 MB. Pantau pemakaiannya di dashboard Turso, dan perpendek masa simpan dokumen di Pengaturan bila hampir penuh. Cadangan data berisi informasi pelanggan, jadi simpan di tempat yang aman.
 
-## Perintah lain
+## Versi Cloudflare
 
-| Kebutuhan | Perintah |
-|---|---|
-| Mengganti password admin (semua sesi langsung keluar) | `npx wrangler secret put ADMIN_PASSWORD` |
-| Melihat catatan kesalahan server | `npx wrangler tail` |
-| Mencadangkan data pesanan | `npx wrangler d1 export DB --remote --output cadangan.sql` |
-| Mencoba di komputer sendiri | isi `.dev.vars` dengan `ADMIN_PASSWORD=...`, lalu `npm run dev` |
-
-Berkas cadangan berisi data pelanggan. Simpan di tempat yang aman.
+Versi untuk Cloudflare Workers disimpan di branch `cloudflare`, lengkap dengan panduannya.

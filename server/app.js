@@ -1,13 +1,14 @@
 /* =====================================================================
-   Backend TeliTeks untuk Cloudflare Workers.
-   D1  (env.DB)     pesanan, pengaturan, testimoni, notifikasi
-   KV  (env.FILES)  dokumen, bukti bayar, laporan (terhapus sendiri saat masa simpan habis)
-   Rahasia: ADMIN_PASSWORD (wajib), MIDTRANS_SERVER_KEY (opsional)
+   Backend TeliTeks untuk Vercel (Node.js) dengan basis data Turso.
+   Dokumen, bukti bayar, dan laporan ikut disimpan di basis data dalam potongan 1,5 MB,
+   karena Vercel membatasi satu permintaan 4,5 MB.
+   Rahasia: ADMIN_PASSWORD (wajib), TURSO_* (dari integrasi Turso), MIDTRANS_SERVER_KEY (opsional)
    Harga, kuota, status, dan hak akses selalu diputuskan di sini, tidak pernah dari browser.
    ===================================================================== */
 import { DEFAULT_SETTINGS, DEFAULT_TESTIMONIALS } from './defaults.js';
+import { openDb } from './db.js';
 
-const HOUR = 36e5, DAY = 864e5, KV_MAX = 24 * 1048576, UNPAID_HOURS = 24;
+const HOUR = 36e5, DAY = 864e5, PART = 1.5 * 1048576, UNPAID_HOURS = 24;
 const CLOSED = ['ditolak', 'dibatalkan'], WORKING = ['dibayar', 'antrean', 'diproses'];
 const LABEL = { menunggu_pembayaran: 'Menunggu Pembayaran', menunggu_verifikasi: 'Menunggu Verifikasi Pembayaran', dibayar: 'Pembayaran Diterima', antrean: 'Dalam Antrean Pengecekan', diproses: 'Sedang Diproses', selesai: 'Selesai', ditolak: 'Pesanan Ditolak', dibatalkan: 'Pesanan Dibatalkan' };
 const MAGIC = { pdf: [0x25, 0x50, 0x44, 0x46], docx: [0x50, 0x4B, 3, 4], doc: [0xD0, 0xCF, 0x11, 0xE0] };
@@ -57,6 +58,7 @@ async function notifyCustomer(env, id, text) {
 /* ---------- basis data ---------- */
 let ready;
 const setup = env => ready ||= (async () => {
+  try { if (await metaOf(env, 'skema') === '1') return; } catch { /* tabel belum ada */ }
   await env.DB.batch([
     'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, token TEXT NOT NULL, name_key TEXT NOT NULL, status TEXT NOT NULL, offer INTEGER NOT NULL, price INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL)',
@@ -66,16 +68,21 @@ const setup = env => ready ||= (async () => {
     'CREATE TABLE IF NOT EXISTS notices (id TEXT PRIMARY KEY, dest TEXT NOT NULL, order_id TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)',
     'CREATE INDEX IF NOT EXISTS notices_dest ON notices (dest, at)',
     'CREATE TABLE IF NOT EXISTS push (order_id TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (order_id, endpoint))',
+    'CREATE TABLE IF NOT EXISTS files (k TEXT PRIMARY KEY, up TEXT NOT NULL UNIQUE, name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, parts INTEGER NOT NULL, exp INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS parts (up TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (up, n))',
     'CREATE TABLE IF NOT EXISTS hits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, exp INTEGER NOT NULL)'
   ].map(q => env.DB.prepare(q)));
-  const first = await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('secret', ?) ON CONFLICT (k) DO NOTHING RETURNING k").bind(rand(32)).first();
-  if (first) await env.DB.batch([
+  await env.DB.batch([
+    env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('secret', ?)").bind(rand(32)),
+    env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('sapu', '0')"),
     env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('rev', '1')"),
     env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('settings', ?)").bind(JSON.stringify(DEFAULT_SETTINGS)),
-    ...DEFAULT_TESTIMONIALS.map(t => env.DB.prepare('INSERT OR IGNORE INTO testimonials (id, approved, at, data) VALUES (?, 1, ?, ?)').bind(t.id, t.at, JSON.stringify(t)))
+    ...DEFAULT_TESTIMONIALS.map(t => env.DB.prepare("INSERT OR IGNORE INTO testimonials (id, approved, at, data) SELECT ?, 1, ?, ? WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = 'skema')").bind(t.id, t.at, JSON.stringify(t))),
+    env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('skema', '1')")
   ]);
 })().catch(e => { ready = null; throw e; });
 const metaOf = async (env, k) => (await env.DB.prepare('SELECT v FROM meta WHERE k = ?').bind(k).first())?.v;
+let secretMemo; const secretOf = async env => secretMemo ||= await metaOf(env, 'secret');
 const settingsOf = async env => ({ ...DEFAULT_SETTINGS, ...JSON.parse(await metaOf(env, 'settings') || '{}') });
 const bump = env => env.DB.prepare("UPDATE meta SET v = CAST(v AS INTEGER) + 1 WHERE k = 'rev'");
 const notice = (env, dest, id, text) => env.DB.prepare('INSERT INTO notices (id, dest, order_id, text, at) VALUES (?, ?, ?, ?, ?)').bind(rand(8), dest, id, text.slice(0, 400), Date.now());
@@ -103,11 +110,11 @@ async function forCustomer(env, o) {
 
 /* ---------- keamanan ---------- */
 async function limit(env, req, name, max, seconds, key) {
-  const now = Date.now(), who = key ?? await sha((req.headers.get('cf-connecting-ip') || 'lokal') + await metaOf(env, 'secret'));
+  const now = Date.now(), who = key ?? await sha((req.headers.get('x-real-ip') || 'lokal') + await secretOf(env));
   const r = await env.DB.prepare('INSERT INTO hits (k, n, exp) VALUES (?1, 1, ?2) ON CONFLICT (k) DO UPDATE SET n = CASE WHEN exp < ?3 THEN 1 ELSE n + 1 END, exp = CASE WHEN exp < ?3 THEN ?2 ELSE exp END RETURNING n').bind(`${name}:${who}`, now + seconds * 1000, now).first();
   if (r.n > max) throw new Fail(429, 'Terlalu banyak percobaan. Tunggu beberapa menit, lalu coba lagi.');
 }
-const sign = async (env, exp) => sha(`${exp}.${await metaOf(env, 'secret')}.${env.ADMIN_PASSWORD}`); // ganti password = semua sesi berakhir
+const sign = async (env, exp) => sha(`${exp}.${await secretOf(env)}.${env.ADMIN_PASSWORD}`); // ganti password = semua sesi berakhir
 const COOKIE = '__Host-teliteks';
 async function isAdmin(env, req) {
   const m = new RegExp(`(?:^|;\\s*)${COOKIE}=(\\d+)\\.([0-9a-f]{64})`).exec(req.headers.get('cookie') || '');
@@ -119,18 +126,35 @@ async function owned(env, req, id) { // pelanggan: harus memegang token pesanan
 }
 
 /* ---------- berkas ---------- */
-async function readFile(req, maxMB) {
-  if (+req.headers.get('content-length') > maxMB * 1048576) throw new Fail(413, `Ukuran berkas melebihi ${maxMB} MB.`);
-  const b = await req.arrayBuffer(); if (!b.byteLength) throw new Fail(400, 'Berkas kosong.'); if (b.byteLength > maxMB * 1048576) throw new Fail(413, `Ukuran berkas melebihi ${maxMB} MB.`); return b;
+/* Unggahan berpotongan: browser mengirim tiap potongan ke /api/uploads/{kode acak}/{nomor},
+   lalu kodenya disebut saat membuat pesanan atau menyimpan hasil. Sisa yang tidak dipakai dihapus dalam 2 jam. */
+async function rawBody(req, max, label) {
+  if (+req.headers.get('content-length') > max) throw new Fail(413, `Ukuran ${label} terlalu besar.`);
+  const b = await req.arrayBuffer(); if (!b.byteLength) throw new Fail(400, 'Berkas kosong.'); if (b.byteLength > max) throw new Fail(413, `Ukuran ${label} terlalu besar.`); return b;
 }
-const starts = (b, m) => { const u = new Uint8Array(b, 0, Math.min(12, b.byteLength)); return m.every((x, i) => u[i] === x); };
-const imageType = b => { const u = new Uint8Array(b, 0, Math.min(12, b.byteLength)), a = String.fromCharCode(...u); return starts(b, [0x89, 0x50, 0x4E, 0x47]) ? 'image/png' : starts(b, [0xFF, 0xD8, 0xFF]) ? 'image/jpeg' : a.startsWith('RIFF') && a.slice(8) === 'WEBP' ? 'image/webp' : ''; };
+async function putPart(env, req, up, n) {
+  if (!/^[0-9a-f]{32}$/.test(up) || !/^\d{1,2}$/.test(n || '')) throw new Fail(400, 'Unggahan tidak valid.'); if (!await isAdmin(env, req)) await limit(env, req, 'unggah', 150, 3600);
+  if (await env.DB.prepare('SELECT 1 x FROM files WHERE up = ?').bind(up).first()) throw new Fail(409, 'Unggahan ini sudah dipakai.');
+  const b = await rawBody(req, PART, 'potongan'); await env.DB.prepare('INSERT OR REPLACE INTO parts (up, n, at, data) VALUES (?, ?, ?, ?)').bind(up, +n, Date.now(), new Uint8Array(b)).run(); return json({ ok: true });
+}
+async function takeUpload(env, up, maxMB) {
+  if (!/^[0-9a-f]{32}$/.test(String(up))) throw new Fail(400, 'Berkas belum diunggah.');
+  const l = (await env.DB.prepare('SELECT n, length(data) len FROM parts WHERE up = ? ORDER BY n').bind(up).all()).results, size = l.reduce((a, x) => a + x.len, 0);
+  if (!l.length || l.some((x, i) => x.n !== i) || await env.DB.prepare('SELECT 1 x FROM files WHERE up = ?').bind(up).first()) throw new Fail(400, 'Unggahan belum lengkap. Coba unggah lagi.'); if (size > maxMB * 1048576) throw new Fail(413, `Ukuran berkas melebihi ${maxMB} MB.`);
+  return { up, size, parts: l.length, head: new Uint8Array((await env.DB.prepare('SELECT substr(data, 1, 16) h FROM parts WHERE up = ? AND n = 0').bind(up).first()).h) };
+}
+const starts = (u, m) => m.every((x, i) => u[i] === x);
+const imageType = b => { const u = new Uint8Array(b, 0, Math.min(12, b.byteLength)), a = String.fromCharCode(...u); return starts(u, [0x89, 0x50, 0x4E, 0x47]) ? 'image/png' : starts(u, [0xFF, 0xD8, 0xFF]) ? 'image/jpeg' : a.startsWith('RIFF') && a.slice(8) === 'WEBP' ? 'image/webp' : ''; };
 const fileName = v => str(String(v || '').replace(/[\\/:*?"<>|]/g, '-'), 1, 180, 'Nama berkas');
-const putFile = (env, kind, id, buf, name, type, days) => env.FILES.put(`${kind}:${id}`, buf, { expirationTtl: Math.max(60, Math.round(days * 86400)), metadata: { name, type } });
-const dropFiles = (env, id, kinds) => Promise.all(kinds.map(k => env.FILES.delete(`${k}:${id}`)));
-async function sendFile(env, kind, id) {
-  const { value, metadata: m } = await env.FILES.getWithMetadata(`${kind}:${id}`, 'stream'); if (!value) throw new Fail(404, 'Berkas sudah tidak tersedia.');
-  return new Response(value, { headers: { 'content-type': m.type, 'content-disposition': `${kind === 'proof' ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(m.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))}`, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" } });
+/* Berkas dicatat dengan masa simpan. Mengganti berkas menghapus potongan yang lama. */
+const attach = (env, kind, id, u, name, type, days) => { const k = `${kind}:${id}`; return [
+  env.DB.prepare('DELETE FROM parts WHERE up IN (SELECT up FROM files WHERE k = ?)').bind(k),
+  env.DB.prepare('INSERT OR REPLACE INTO files (k, up, name, type, size, parts, exp) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(k, u.up, name, type, u.size, u.parts, Date.now() + days * DAY)]; };
+const detach = (env, id, kinds) => kinds.flatMap(x => { const k = `${x}:${id}`; return [env.DB.prepare('DELETE FROM parts WHERE up IN (SELECT up FROM files WHERE k = ?)').bind(k), env.DB.prepare('DELETE FROM files WHERE k = ?').bind(k)]; });
+const dropFiles = async (env, id, kinds) => { if (kinds.length) await env.DB.batch(detach(env, id, kinds)); };
+async function sendFile(env, req, kind, id) {
+  const f = await env.DB.prepare('SELECT * FROM files WHERE k = ? AND exp > ?').bind(`${kind}:${id}`, Date.now()).first(), n = +(new URL(req.url).searchParams.get('part') || 0), p = f && await env.DB.prepare('SELECT data FROM parts WHERE up = ? AND n = ?').bind(f.up, n).first(); if (!p) throw new Fail(404, 'Berkas sudah tidak tersedia.');
+  return new Response(new Uint8Array(p.data), { headers: { 'content-type': f.parts > 1 ? 'application/octet-stream' : f.type, 'x-parts': String(f.parts), 'x-type': f.type, 'content-disposition': `${kind === 'proof' ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))}`, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox" } });
 }
 
 /* ---------- harga dan kuota pelanggan baru ---------- */
@@ -144,22 +168,19 @@ async function quote(env, name) {
 
 async function createOrder(env, req) {
   await limit(env, req, 'pesan', 20, 3600);
-  const s = await settingsOf(env), h = head(req, 'x-order'), name = str(String(h.name || '').replace(/\s+/g, ' '), 2, 60, 'Nama pemesan'), fn = fileName(h.fileName), ext = fn.split('.').pop().toLowerCase();
+  const s = await settingsOf(env), h = await body(req), name = str(String(h.name || '').replace(/\s+/g, ' '), 2, 60, 'Nama pemesan'), fn = fileName(h.fileName), ext = fn.split('.').pop().toLowerCase();
   if (h.consent !== true) throw new Fail(400, 'Persetujuan diperlukan sebelum dokumen diproses.');
   if (!s.formats.includes(ext)) throw new Fail(400, `Format .${ext.slice(0, 8)} tidak diterima.`);
-  const buf = await readFile(req, s.maxMB); if (!starts(buf, MAGIC[ext])) throw new Fail(400, 'Isi berkas tidak sesuai formatnya. Simpan ulang dokumen lalu coba lagi.');
+  const u = await takeUpload(env, h.upload, s.maxMB); if (!starts(u.head, MAGIC[ext])) throw new Fail(400, 'Isi berkas tidak sesuai formatnya. Simpan ulang dokumen lalu coba lagi.');
   const p = s.packages[0], f = s.offer, t = Date.now(), d = new Date(t + 7 * HOUR), A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const id = `TT-${d.toISOString().slice(2, 10).replace(/-/g, '')}-` + [...crypto.getRandomValues(new Uint8Array(6))].map(b => A[b % 32]).join('');
-  const data = { name, docName: fn.replace(/\.\w+$/, '').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Dokumen', packageId: p.id, packageName: p.name, subtotal: p.price, eta: p.eta, dueAt: null, note: '', file: { name: fn, size: buf.byteLength, deletedAt: null }, consentAt: t, payment: { state: 'unpaid', methodId: '', method: '', amount: 0, proof: null, submittedAt: null, verifiedAt: null, note: '' }, result: null, doneAt: null, log: [{ at: t, by: 'Pelanggan', text: 'Pesanan dibuat' }] };
+  const data = { name, docName: fn.replace(/\.\w+$/, '').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Dokumen', packageId: p.id, packageName: p.name, subtotal: p.price, eta: p.eta, dueAt: null, note: '', file: { name: fn, size: u.size, deletedAt: null }, consentAt: t, payment: { state: 'unpaid', methodId: '', method: '', amount: 0, proof: null, submittedAt: null, verifiedAt: null, note: '' }, result: null, doneAt: null, log: [{ at: t, by: 'Pelanggan', text: 'Pesanan dibuat' }] };
   /* Kuota diperiksa di dalam satu perintah INSERT, jadi dua pesanan bersamaan tidak bisa melewati batas. */
   const mine = `(SELECT COUNT(*) FROM orders WHERE name_key = ?3 AND offer = 1 AND ${LIVE})`;
-  await env.DB.prepare(`INSERT INTO orders (id, token, name_key, status, offer, price, created_at, updated_at, rev, data)
+  await env.DB.batch([env.DB.prepare(`INSERT INTO orders (id, token, name_key, status, offer, price, created_at, updated_at, rev, data)
     SELECT ?1, ?2, ?3, 'menunggu_pembayaran', o, CASE o WHEN 1 THEN ?4 ELSE ?5 END, ?6, ?6, 1, ?7 FROM (SELECT CASE WHEN ?8 = 1 AND (
       (${mine} > 0 AND ${mine} < ?9) OR (NOT EXISTS (SELECT 1 FROM orders WHERE name_key = ?3 AND ${LIVE}) AND (SELECT COUNT(DISTINCT name_key) FROM orders WHERE offer = 1 AND ${LIVE}) < ?10)
-    ) THEN 1 ELSE 0 END AS o)`).bind(id, rand(24), nameKey(name), f.price, p.price, t, JSON.stringify(data), f.on && f.price < p.price ? 1 : 0, f.times, f.quota).run();
-  try { await putFile(env, 'doc', id, buf, fn, MIME[ext], 60); }
-  catch (e) { await env.DB.prepare('DELETE FROM orders WHERE id = ?').bind(id).run(); console.error('KV', e.message); throw new Fail(503, 'Dokumen gagal disimpan. Coba lagi sebentar lagi.'); }
-  await env.DB.batch([bump(env), notice(env, 'admin', id, `Pesanan baru dari ${name}.`)]);
+    ) THEN 1 ELSE 0 END AS o)`).bind(id, rand(24), nameKey(name), f.price, p.price, t, JSON.stringify(data), f.on && f.price < p.price ? 1 : 0, f.times, f.quota), ...attach(env, 'doc', id, u, fn, MIME[ext], 60), bump(env), notice(env, 'admin', id, `Pesanan baru dari ${name}.`)]);
   return json(await forCustomer(env, await orderOf(env, id)), 201);
 }
 
@@ -167,8 +188,8 @@ async function submitProof(env, req, o) {
   if (o.status !== 'menunggu_pembayaran') throw new Fail(409, 'Pesanan ini tidak sedang menunggu pembayaran.');
   await limit(env, req, 'bukti', 10, 3600, o.id);
   const h = head(req, 'x-proof'), m = (await settingsOf(env)).methods.find(x => x.active && x.id === h.methodId); if (!m) throw new Fail(400, 'Metode pembayaran tidak tersedia.');
-  const amount = int(h.amount, 1, 1e9, 'Nominal'), buf = await readFile(req, 5), type = imageType(buf); if (!type) throw new Fail(400, 'Gunakan gambar PNG, JPG, atau WEBP.');
-  await putFile(env, 'proof', o.id, buf, 'bukti-' + o.id + '.' + type.slice(6), type, 365);
+  const amount = int(h.amount, 1, 1e9, 'Nominal'), buf = await rawBody(req, PART, 'gambar'), type = imageType(buf); if (!type) throw new Fail(400, 'Gunakan gambar PNG, JPG, atau WEBP.');
+  const up = rand(16); await env.DB.batch([env.DB.prepare('INSERT INTO parts (up, n, at, data) VALUES (?, 0, ?, ?)').bind(up, Date.now(), new Uint8Array(buf)), ...attach(env, 'proof', o.id, { up, size: buf.byteLength, parts: 1 }, 'bukti-' + o.id + '.' + type.slice(6), type, 365)]);
   Object.assign(o.payment, { state: 'pending', methodId: m.id, method: m.name, amount, proof: { name: 'bukti-' + o.id }, submittedAt: Date.now(), note: '' });
   move(o, 'menunggu_verifikasi', 'Pelanggan', 'Bukti pembayaran diunggah');
   return save(env, o, [notice(env, 'admin', o.id, `${o.name} mengunggah bukti pembayaran.`)]);
@@ -182,7 +203,7 @@ async function createCharge(env, req, o) {
   if (o.status !== 'menunggu_pembayaran') throw new Fail(409, 'Pesanan ini tidak sedang menunggu pembayaran.');
   await limit(env, req, 'bayar', 10, 3600, o.id);
   const list = o.payment.charges || [], last = list.at(-1); if (last && Date.now() - last.at < 50 * 6e4) return { checkoutUrl: last.url };
-  const m = mid(env), origin = new URL(req.url).origin, oid = `${o.id}-${list.length + 1}`, pay = String(env.MIDTRANS_PAYMENTS || '').split(',').map(x => x.trim()).filter(Boolean);
+  const m = mid(env), origin = new URL(req.url).origin, oid = `${o.id}-${list.length + 1}`, pay = String(env.MIDTRANS_PAYMENTS ?? 'other_qris,gopay').split(',').map(x => x.trim()).filter(Boolean);
   const r = await fetch(m.snap + '/transactions', { method: 'POST', headers: { ...m.headers, ...(origin.startsWith('https:') && { 'x-override-notification': origin + '/api/webhooks/midtrans' }) }, body: JSON.stringify({
     transaction_details: { order_id: oid, gross_amount: o.price }, item_details: [{ id: o.packageId, name: o.packageName.slice(0, 50), price: o.price, quantity: 1 }], customer_details: { first_name: o.name },
     ...(pay.length && { enabled_payments: pay }), expiry: { unit: 'minutes', duration: 60 }, callbacks: { finish: `${origin}/#/bayar/${o.id}` } }) });
@@ -236,13 +257,13 @@ const orderActions = {
 };
 async function saveResult(env, req, o) {
   if (o.payment.state !== 'verified' || CLOSED.includes(o.status)) throw new Fail(409, 'Pembayaran belum diverifikasi.');
-  const h = head(req, 'x-result'), s = await settingsOf(env), similarity = int(h.similarity, 0, 100, 'Similarity'), checkedAt = int(h.checkedAt, 1, Date.now() + 6e4, 'Tanggal pemeriksaan'), note = str(h.note || '', 0, 1000, 'Catatan'), parts = partsOf(h.parts);
+  const h = await body(req), s = await settingsOf(env), similarity = int(h.similarity, 0, 100, 'Similarity'), checkedAt = int(h.checkedAt, 1, Date.now() + 6e4, 'Tanggal pemeriksaan'), note = str(h.note || '', 0, 1000, 'Catatan'), parts = partsOf(h.parts);
   let report = o.result?.report, meta = o.result?.meta || null;
-  if (h.fileName) { const buf = await readFile(req, 24); if (!starts(buf, MAGIC.pdf)) throw new Fail(400, 'Laporan harus PDF.'); report = { name: fileName(h.fileName), size: buf.byteLength }; meta = metaOfReport(h.meta); await putFile(env, 'report', o.id, buf, report.name, MIME.pdf, s.retentionReport + 1); }
+  let files = []; if (h.fileName) { const u = await takeUpload(env, h.upload, 24); if (!starts(u.head, MAGIC.pdf)) throw new Fail(400, 'Laporan harus PDF.'); report = { name: fileName(h.fileName), size: u.size }; meta = metaOfReport(h.meta); files = attach(env, 'report', o.id, u, report.name, MIME.pdf, s.retentionReport + 1); }
   if (!report || report.deletedAt) throw new Fail(400, 'Laporan PDF belum diunggah.');
   o.result = { similarity, parts, meta, checkedAt, note, report }; let msg = '';
   if (h.finish) { move(o, 'selesai', 'Admin', 'Laporan diunggah dan pesanan selesai'); o.doneAt = Date.now(); msg = 'Laporan pemeriksaan sudah bisa diunduh.'; } else log(o, 'Admin', 'Draf hasil disimpan', true);
-  return save(env, o, [], msg);
+  return save(env, o, files, msg);
 }
 
 /* Setiap pengaturan diperiksa satu per satu. Kunci yang tidak dikenal diabaikan. */
@@ -280,7 +301,7 @@ async function admin(env, req, method, p) {
   }
   if (what === 'orders') {
     const o = await orderOf(env, id); if (!o) throw new Fail(404, 'Pesanan tidak ditemukan.');
-    if (method === 'GET' && act === 'files') { if (!['doc', 'proof', 'report'].includes(p[3])) throw new Fail(404, 'Tidak ditemukan.'); return sendFile(env, p[3], o.id); }
+    if (method === 'GET' && act === 'files') { if (!['doc', 'proof', 'report'].includes(p[3])) throw new Fail(404, 'Tidak ditemukan.'); return sendFile(env, req, p[3], o.id); }
     if (method === 'DELETE' && !act) { await env.DB.batch([env.DB.prepare('DELETE FROM orders WHERE id = ?').bind(o.id), env.DB.prepare('DELETE FROM notices WHERE order_id = ?').bind(o.id), env.DB.prepare('DELETE FROM testimonials WHERE order_id = ?').bind(o.id), env.DB.prepare('DELETE FROM push WHERE order_id = ?').bind(o.id), bump(env)]); await dropFiles(env, o.id, ['doc', 'proof', 'report']); return json({ ok: true }); }
     let r; if (method === 'PUT' && act === 'result') r = await saveResult(env, req, o);
     else if (method === 'POST' && Object.hasOwn(orderActions, act)) { const msg = await orderActions[act](env, o, await body(req)); r = await save(env, o, [], msg); }
@@ -294,7 +315,9 @@ async function admin(env, req, method, p) {
 async function route(env, req) {
   const u = new URL(req.url), method = req.method, p = u.pathname.slice(5).split('/').map(decodeURIComponent), [a, id, act, kind] = p;
   if (a === 'webhooks' && id === 'midtrans' && method === 'POST') return webhook(env, req);
-  if (method !== 'GET') { const o = req.headers.get('origin'); if (o && o !== u.origin) throw new Fail(403, 'Asal permintaan ditolak.'); }
+  if (method !== 'GET') { const o = req.headers.get('origin'); if (o && new URL(o).host !== (req.headers.get('x-forwarded-host') || u.host)) throw new Fail(403, 'Asal permintaan ditolak.'); }
+  if (a === 'uploads' && method === 'PUT') return putPart(env, req, String(id), act);
+  if (a === 'sapu' && method === 'GET') return json({ ok: true }); // dipanggil cron; pembersihan dijalankan di handle()
   if (a === 'config' && method === 'GET') { const s = await settingsOf(env), { csvSep, ...pub } = s; return json({ settings: { ...pub, methods: s.methods.filter(m => m.active) }, gateway: { ready: gatewayOf(env, s).ready, name: s.gateway.name }, push: (await vapid(env)).pub, left: await quotaLeft(env, s), testimonials: await samples(env) }); }
   if (a === 'quote' && method === 'POST') { await limit(env, req, 'harga', 120, 600); return json(await quote(env, str((await body(req)).name, 1, 60, 'Nama'))); }
   if (a === 'lookup' && method === 'POST') {
@@ -315,7 +338,7 @@ async function route(env, req) {
       return json({ orders: out, notices: out.length ? await noticesFor(env, out.map(o => o.id), 30) : [] });
     }
     const o = await owned(env, req, id);
-    if (method === 'GET' && act === 'files') { if (kind === 'report' && o.status !== 'selesai') throw new Fail(404, 'Laporan belum tersedia.'); if (!['doc', 'proof', 'report'].includes(kind)) throw new Fail(404, 'Tidak ditemukan.'); return sendFile(env, kind, o.id); }
+    if (method === 'GET' && act === 'files') { if (kind === 'report' && o.status !== 'selesai') throw new Fail(404, 'Laporan belum tersedia.'); if (!['doc', 'proof', 'report'].includes(kind)) throw new Fail(404, 'Tidak ditemukan.'); return sendFile(env, req, kind, o.id); }
     if (method !== 'POST') throw new Fail(405, 'Metode salah.');
     if (act === 'pay') return json(await createCharge(env, req, o));
     if (act === 'check') { await limit(env, req, 'cek', 40, 120, o.id); const c = o.payment.charges || []; if (o.payment.state !== 'verified' && env.MIDTRANS_SERVER_KEY) for (const x of c.slice(-2)) if (!x.paid) await settle(env, x.oid); return json(await forCustomer(env, await orderOf(env, o.id))); }
@@ -354,15 +377,16 @@ export async function cleanup(env) {
     await save(env, o); await dropFiles(env, o.id, gone);
   } catch (e) { console.error('hapus', o.id, e.message); }
   await env.DB.batch([env.DB.prepare('DELETE FROM hits WHERE exp < ?').bind(now), env.DB.prepare('DELETE FROM notices WHERE at < ?').bind(now - 90 * DAY), env.DB.prepare("DELETE FROM push WHERE order_id NOT IN (SELECT id FROM orders WHERE status NOT IN ('selesai','ditolak','dibatalkan') OR updated_at > ?)").bind(now - DAY)]);
+  await env.DB.batch([env.DB.prepare('DELETE FROM files WHERE exp < ?').bind(now), env.DB.prepare('DELETE FROM parts WHERE at < ? AND up NOT IN (SELECT up FROM files)').bind(now - 2 * HOUR)]);
   return { closed: late.length, cleaned: old.length };
 }
 
-export default {
-  async fetch(req, bindings, ctx) {
-    const env = { ...bindings, ctx };
-    if (!new URL(req.url).pathname.startsWith('/api/')) return new Response('Halaman tidak ditemukan', { status: 404 });
-    try { await setup(env); return await route(env, req); }
-    catch (e) { if (e instanceof Fail) return json({ message: e.message }, e.status); console.error(e.stack || e); return json({ message: 'Server sedang bermasalah. Coba lagi sebentar lagi.' }, 500); }
-  },
-  async scheduled(ev, bindings, ctx) { const env = { ...bindings, ctx }; ctx.waitUntil(setup(env).then(() => cleanup(env))); }
-};
+/* Pembersihan menumpang permintaan biasa, paling sering sekali sejam. Cron harian di vercel.json hanya jaring pengaman. */
+async function maybeSweep(env) { const now = Date.now(); if (await env.DB.prepare("UPDATE meta SET v = ? WHERE k = 'sapu' AND CAST(v AS INTEGER) < ? RETURNING k").bind(String(now), now - HOUR).first()) await cleanup(env); }
+
+export async function handle(req, { waitUntil }) {
+  try {
+    const env = { ...process.env, DB: openDb(), ctx: { waitUntil } }; if (!env.DB) throw new Fail(503, 'Basis data belum terhubung. Hubungkan Turso ke proyek ini di Vercel, lalu deploy ulang.');
+    await setup(env); const r = await route(env, req); if (/^\/api\/(config|sapu)$/.test(new URL(req.url).pathname)) waitUntil(maybeSweep(env).catch(e => console.error('sapu', e.message))); return r;
+  } catch (e) { if (e instanceof Fail) return json({ message: e.message }, e.status); console.error(e.stack || e); return json({ message: 'Server sedang bermasalah. Coba lagi sebentar lagi.' }, 500); }
+}
